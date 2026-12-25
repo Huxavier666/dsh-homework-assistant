@@ -1,0 +1,7 @@
+# DeepSeek Harness (dsh) bundle patch
+# 注意：此格式来自公开文章整理，可能与你电脑上的 dsh 版本不完全一致。
+# 安装前请按 README 的说明，先核对本机 dsh 版本的插件/bundle 规范。
+insert:
+  - id: homework-assistant
+    name: dsh-homework-assistant
+    entry: ./index.js

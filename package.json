@@ -1,0 +1,1 @@
+{"description":"DeepSeek Harness 作业助手插件：作业指令模板、交付检查、违规拦截、学习平台入口指引、教材术语核对","dsh":{"bundle":"cordis.patch.yml"},"engines":{"node":">=18"},"keywords":["dsh-plugin","deepseek-harness","dsh","homework","student","cordis"],"license":"MIT","main":"index.js","name":"dsh-homework-assistant","scripts":{"test":"node test.js"},"type":"commonjs","version":"0.1.0"}
