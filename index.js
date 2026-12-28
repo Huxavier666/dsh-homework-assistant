@@ -1,16 +1,21 @@
 'use strict';
 
 /**
- * dsh-homework-assistant
- * DeepSeek Harness (dsh) 作业助手插件（纯 JS、无依赖）
+ * dsh-homework-assistant v0.2.0
+ * DeepSeek Harness (dsh) 作业助手插件（纯 JS、零依赖）
  *
  * 设计原则：
- * - 核心逻辑是纯函数，可独立用 node test.js 测试，不依赖 dsh 运行时。
- * - apply(ctx) 用防御式写法注册工具：dsh 插件 API 来自公开文章整理，
- *   可能与本机版本不完全一致；注册失败不会抛错拖垮宿主，
- *   纯函数仍可被 require 后直接调用。
+ * - 已按 DSH 0.3.0 真实插件协议对齐：支持 JSON Schema `parameters`、`TEXT_OUTPUT`
+ *   （`{ text }` + `render`）、`config` 注入与 `dispose` 生命周期清理。
+ * - 默认 `toolMode: 'compact'`（省词元模式，仅注册 `homework_assistant` + `homework_guard`），
+ *   也可在配置中设为 `toolMode: 'full'` 注册全部独立工具。
+ * - 核心逻辑全部为纯函数（除 `homeworkChecklist({ dir })` 可选本地目录体检外），
+ *   不依赖 dsh 即可直接 require 调用与 `node test.js` 测试。
  * - 不存账号密码、不自动填密码、不破解/不绕过人机验证、不代填计分考试。
  */
+
+const fs = require('node:fs');
+const path = require('node:path');
 
 const DEFAULT_STUDENT = {
   name: '张三',
@@ -19,31 +24,47 @@ const DEFAULT_STUDENT = {
   school: '示例大学',
 };
 
+const TEXT_OUTPUT = {
+  schema: {
+    type: 'object',
+    properties: { text: { type: 'string' } },
+    required: ['text'],
+    additionalProperties: false,
+  },
+  render: (_args, value) => [{ type: 'text', text: String((value && value.text) || '') }],
+};
+
 function pick(obj, key, fallback) {
   return obj && obj[key] != null && String(obj[key]).trim() !== ''
     ? String(obj[key]).trim()
     : fallback;
 }
 
+function resolveStudent(input, fallbackStudent) {
+  const base = fallbackStudent || DEFAULT_STUDENT;
+  const o = input || {};
+  return {
+    name: pick(o, 'name', base.name || DEFAULT_STUDENT.name),
+    studentId: pick(o, 'studentId', base.studentId || DEFAULT_STUDENT.studentId),
+    className: pick(o, 'className', base.className || DEFAULT_STUDENT.className),
+    school: pick(o, 'school', base.school || DEFAULT_STUDENT.school),
+  };
+}
+
+function sanitizeFilenamePart(str) {
+  return String(str || '')
+    .replace(/[<>:"/\\|?*\x00-\x1f]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 /**
  * homework_brief：生成给 dsh 的作业任务指令模板。
- * @param {object} [input]
- * @param {string} [input.course] 课程名
- * @param {string} [input.task] 作业内容/要求
- * @param {string} [input.delivery] 交付格式说明
- * @param {string} [input.name] 姓名
- * @param {string} [input.studentId] 学号
- * @param {string} [input.className] 班级
- * @param {string} [input.school] 学校
- * @param {string[]} [input.extraRules] 额外规则
- * @returns {string} 可直接粘贴给 dsh 的指令
  */
-function homeworkBrief(input) {
+function homeworkBrief(input, config) {
   const o = input || {};
-  const name = pick(o, 'name', DEFAULT_STUDENT.name);
-  const studentId = pick(o, 'studentId', DEFAULT_STUDENT.studentId);
-  const className = pick(o, 'className', DEFAULT_STUDENT.className);
-  const school = pick(o, 'school', DEFAULT_STUDENT.school);
+  const student = resolveStudent(o, config && config.student);
+  const { name, studentId, className, school } = student;
   const course = pick(o, 'course', '（填课程名）');
   const task = pick(o, 'task', '（填老师布置的作业要求，原文照抄）');
   const delivery = pick(
@@ -70,7 +91,7 @@ function homeworkBrief(input) {
     '1. 禁止乱装软件/库：不要 pip install / npm install 新包（尤其 matplotlib、onnxruntime 这类大包），除非我明确同意。已有软件（如 Label Studio）自带的界面和功能优先用。',
     '2. 只要截图时就只交截图：不要额外导出 JSON/XML/其他格式文件，不要把交付格式搞错。',
     '3. 截图必须是真实软件界面：禁止用代码画假波形图、假界面图、假截图冒充。',
-    '4. 文件名严格按规范：整体作业文件名用「姓名+学号」（如 ' + name + studentId + '），报告文件名也要含姓名和学号；交之前逐字核对，不要多字、少字、不要文件夹套文件夹。',
+    `4. 文件名严格按规范：整体作业文件名用「姓名+学号」（如 ${name}${studentId}），报告文件名也要含姓名和学号；交之前逐字核对，不要多字、少字、不要文件夹套文件夹。`,
     '5. 报告/网页文字用学生口吻写，朴实自然，不要写得太 AI，不要出现“史料严谨版”“转述不编造”“互校”这类过程说明；需要出处时只简单列「史料来源」书名。',
     '6. 数量逐项核对：老师要求几张图/几段视频/几句文本/几段音频，就做几份，截图有多少就有多少，不要漏、不要凑数。',
     '7. 不确定的地方先停下来问我，不要编造数据、不要编造老师没说过的要求。',
@@ -93,20 +114,50 @@ function homeworkBrief(input) {
   return lines.join('\n');
 }
 
+function scanDeliveryDir(dirPath) {
+  const absDir = path.resolve(dirPath);
+  if (!fs.existsSync(absDir)) {
+    return { exists: false, absDir, topEntries: [], allFiles: [], emptyFiles: [], nestedOnlySubdir: null };
+  }
+  const topRaw = fs.readdirSync(absDir, { withFileTypes: true });
+  const topEntries = topRaw.map((d) => ({ name: d.name, isDir: d.isDirectory() }));
+  const nestedOnlySubdir =
+    topEntries.length === 1 && topEntries[0].isDir ? topEntries[0].name : null;
+
+  const allFiles = [];
+  const emptyFiles = [];
+  function walk(cur, relPrefix) {
+    const entries = fs.readdirSync(cur, { withFileTypes: true });
+    for (const ent of entries) {
+      const full = path.join(cur, ent.name);
+      const rel = relPrefix ? `${relPrefix}/${ent.name}` : ent.name;
+      if (ent.isDirectory()) {
+        walk(full, rel);
+      } else if (ent.isFile()) {
+        let size = 0;
+        try {
+          size = fs.statSync(full).size;
+        } catch {
+          size = 0;
+        }
+        allFiles.push({ rel, name: ent.name, size });
+        if (size === 0) emptyFiles.push(rel);
+      }
+    }
+  }
+  walk(absDir, '');
+  return { exists: true, absDir, topEntries, allFiles, emptyFiles, nestedOnlySubdir };
+}
+
 /**
- * homework_checklist：交付前检查清单。
- * @param {object} [input]
- * @param {string[]} [input.files] 实际交付文件名列表（可选，给了就做简单核对）
- * @param {string} [input.name]
- * @param {string} [input.studentId]
- * @param {number} [input.expectedCount] 期望文件/截图数量（可选）
- * @returns {{items:string[], checks:{label:string, ok:(boolean|null), detail:string}[], text:string}}
+ * homework_checklist：交付前检查清单 + 自动核对（支持文件名数组或真实本地目录 dir）。
  */
-function homeworkChecklist(input) {
+function homeworkChecklist(input, config) {
   const o = input || {};
-  const name = pick(o, 'name', DEFAULT_STUDENT.name);
-  const studentId = pick(o, 'studentId', DEFAULT_STUDENT.studentId);
-  const files = Array.isArray(o.files) ? o.files.map(String) : null;
+  const student = resolveStudent(o, config && config.student);
+  const { name, studentId } = student;
+  const dir = pick(o, 'dir', '');
+  const screenshotsOnly = Boolean(o.screenshotsOnly);
   const expectedCount =
     typeof o.expectedCount === 'number' && o.expectedCount > 0 ? o.expectedCount : null;
 
@@ -122,7 +173,44 @@ function homeworkChecklist(input) {
     '提交前在学习通/智慧职教里确认状态是「待批阅」，不要重复提交已待批阅的作业',
   ];
 
+  let files = Array.isArray(o.files) ? o.files.map(String) : null;
+  let dirInfo = null;
   const checks = [];
+
+  if (dir) {
+    dirInfo = scanDeliveryDir(dir);
+    if (!dirInfo.exists) {
+      checks.push({ label: '交付目录存在性', ok: false, detail: `目录不存在：${dirInfo.absDir}` });
+    } else {
+      files = dirInfo.allFiles.map((f) => f.rel);
+      const baseName = path.basename(dirInfo.absDir);
+      checks.push({
+        label: '目录存在',
+        ok: true,
+        detail: `${dirInfo.absDir}（共 ${dirInfo.allFiles.length} 个文件）`,
+      });
+      checks.push({
+        label: '无文件夹套文件夹',
+        ok: !dirInfo.nestedOnlySubdir,
+        detail: dirInfo.nestedOnlySubdir
+          ? `目录顶层只有单个子文件夹「${dirInfo.nestedOnlySubdir}」，疑似文件夹套文件夹`
+          : '顶层结构正常',
+      });
+      checks.push({
+        label: '无 0 字节空文件/坏图',
+        ok: dirInfo.emptyFiles.length === 0,
+        detail:
+          dirInfo.emptyFiles.length === 0
+            ? '所有文件大小均大于 0'
+            : `发现空文件：${dirInfo.emptyFiles.slice(0, 5).join(', ')}`,
+      });
+      if (!files.some((f) => f.includes(name)) && baseName.includes(name)) {
+        // 如果外层目录名本身包含姓名学号，也纳入整体命名参考
+        files = [baseName, ...files];
+      }
+    }
+  }
+
   if (files) {
     const joined = files.join('\n');
     checks.push({
@@ -133,26 +221,68 @@ function homeworkChecklist(input) {
     checks.push({
       label: '文件名含学号',
       ok: joined.includes(studentId),
-      detail: joined.includes(studentId) ? `找到学号 ${studentId}` : `文件名里没找到学号 ${studentId}，请核对`,
+      detail: joined.includes(studentId)
+        ? `找到学号 ${studentId}`
+        : `文件名里没找到学号 ${studentId}，请核对`,
     });
+
+    // 单独检查报告/PPT/压缩包是否每个都带姓名学号（防止多个文件里只靠一个文件蒙混过关）
+    const deliverables = files.filter((f) => /\.(docx?|pptx?|pdf|zip|rar|7z)$/i.test(f));
+    if (deliverables.length > 0) {
+      const missingMeta = deliverables.filter(
+        (f) => !path.basename(f).includes(name) || !path.basename(f).includes(studentId)
+      );
+      checks.push({
+        label: '报告/PPT/压缩包逐个含姓名学号',
+        ok: missingMeta.length === 0,
+        detail:
+          missingMeta.length === 0
+            ? `已核对 ${deliverables.length} 个文档/压缩包均含「${name}」与 ${studentId}`
+            : `以下文件缺少姓名或学号：${missingMeta.join(', ')}`,
+      });
+    }
+
+    const tempHits = files.filter((f) =>
+      /(^|[\\/])(~\$|thumbs\.db|\.ds_store)|\.tmp$|\.bak$|未命名|新建文件夹|副本|\bcopy\b/i.test(f)
+    );
     checks.push({
-      label: '无明显临时文件',
-      ok: !files.some((f) => /tmp|temp|未命名|新建文件夹|副本|copy/i.test(f)),
-      detail: files.some((f) => /tmp|temp|未命名|新建文件夹|副本|copy/i.test(f))
-        ? '发现疑似临时/副本文件，交之前清掉'
-        : '未发现临时文件命名',
+      label: '无临时/锁/副本文件',
+      ok: tempHits.length === 0,
+      detail:
+        tempHits.length === 0
+          ? '未发现临时/锁/副本文件'
+          : `发现疑似垃圾或锁文件，交之前清掉：${tempHits.slice(0, 5).join(', ')}`,
     });
-  } else {
-    checks.push({ label: '文件名核对', ok: null, detail: '未提供文件列表，请按清单手动核对' });
-  }
-  if (expectedCount != null && files) {
+
+    if (screenshotsOnly) {
+      const extraExports = files.filter((f) => /\.(json|xml|csv|ya?ml)$/i.test(f));
+      checks.push({
+        label: '只要截图时无多余导出文件',
+        ok: extraExports.length === 0,
+        detail:
+          extraExports.length === 0
+            ? '未发现多余的 JSON/XML/CSV 导出文件'
+            : `发现多余导出文件：${extraExports.join(', ')}`,
+      });
+    }
+
+    if (expectedCount != null) {
+      const actualCount = dirInfo && dirInfo.exists ? dirInfo.allFiles.length : files.length;
+      checks.push({
+        label: '文件数量',
+        ok: actualCount === expectedCount,
+        detail: `期望 ${expectedCount} 个，实际 ${actualCount} 个`,
+      });
+    }
+  } else if (!dir) {
     checks.push({
-      label: '文件数量',
-      ok: files.length === expectedCount,
-      detail: `期望 ${expectedCount} 个，实际 ${files.length} 个`,
+      label: '文件名核对',
+      ok: null,
+      detail: '未提供 dir 或 files，请按清单手动核对',
     });
   }
 
+  const ok = checks.every((c) => c.ok !== false);
   const text = [
     '交付前检查清单：',
     ...items.map((it, i) => `${i + 1}. [ ] ${it}`),
@@ -163,7 +293,7 @@ function homeworkChecklist(input) {
     ),
   ].join('\n');
 
-  return { items, checks, text };
+  return { ok, items, checks, files: files || [], text };
 }
 
 const GUARD_RULES = [
@@ -171,9 +301,21 @@ const GUARD_RULES = [
     id: 'install-package',
     level: 'warn',
     pattern:
-      /\b(pip3?|conda|npm|yarn|pnpm|apt(-get)?|brew|choco|winget)\s+(install|add)\b|安装\s*(matplotlib|onnxruntime|tensorflow|pytorch|torch|opencv|scikit)/i,
+      /\b((python3?\s+-m\s+)?pip3?|uv\s+pip|conda|npm|yarn|pnpm|apt(-get)?|brew|choco|winget)\s+(install|add)\b|安装\s*(matplotlib|onnxruntime|tensorflow|pytorch|torch|opencv|scikit)/i,
     message:
-      '计划里要装新软件/库。先确认已有软件（如 Label Studio）能不能直接做；要装必须先经学生同意，别乱装 matplotlib/onnxruntime 这类大包。',
+      '计划里要装新软件/库。先确认已有软件（如 Label Studio）或现有环境能不能直接做；要装必须先经学生同意，别乱装大包。',
+  },
+  {
+    id: 'pipe-shell-exec',
+    level: 'warn',
+    pattern: /\b(curl|wget|irm|iwr)\b[^|\n]{0,120}\|\s*(ba)?sh\b|\birm\b[^|\n]{0,120}\|\s*iex\b/i,
+    message: '计划里包含远程下载并直接管道执行脚本，风险过高，请先下载查看内容再运行。',
+  },
+  {
+    id: 'destructive-delete',
+    level: 'warn',
+    pattern: /\brm\s+-[a-z]*r[a-z]*f\b|\bRemove-Item\b[^\n]{0,80}-Recurse[^\n]{0,40}-Force|\bdel\s+\/[sqf]/i,
+    message: '计划里包含强制递归删除命令，请先确认目标路径，防止误删原始素材、作业模板或游戏存档。',
   },
   {
     id: 'fake-figure',
@@ -221,8 +363,6 @@ const GUARD_RULES = [
 
 /**
  * homework_guard：检查一段计划/命令是否违规。
- * @param {string|{plan?:string, command?:string, text?:string}} input
- * @returns {{ok:boolean, warnings:{id:string, level:string, message:string}[], text:string}}
  */
 function homeworkGuard(input) {
   const text =
@@ -236,18 +376,18 @@ function homeworkGuard(input) {
     }
   }
   const ok = warnings.length === 0;
+  const blocked = warnings.some((w) => w.level === 'block');
   const out = ok
-    ? '未发现违规：没有乱装软件、画假图、破解验证码、代填计分考试等问题。'
+    ? '未发现违规：没有乱装软件、画假图、破解验证码、代填计分考试、危险删除等问题。'
     : [
-        `发现 ${warnings.length} 条警告，请先改计划再执行：`,
+        `发现 ${warnings.length} 条${blocked ? '（含硬禁止项）' : ''}警告，请先改计划再执行：`,
         ...warnings.map((w) => `- [${w.level === 'block' ? '禁止' : '警告'}] ${w.message}`),
       ].join('\n');
-  return { ok, warnings, text: out };
+  return { ok, blocked, warnings, text: out };
 }
 
 /**
  * homework_portals：学习平台入口与登录指引（只给入口，不存账号密码）。
- * @returns {{portals:object[], text:string}}
  */
 function homeworkPortals() {
   const portals = [
@@ -287,8 +427,6 @@ function homeworkPortals() {
 
 /**
  * homework_todo：把平台作业列表整理成待交清单模板。
- * @param {{assignments?: Array<string|{title:string, course?:string, deadline?:string, status?:string}>}} [input]
- * @returns {{rows:object[], text:string}}
  */
 function homeworkTodo(input) {
   const list = input && Array.isArray(input.assignments) ? input.assignments : [];
@@ -327,21 +465,35 @@ function homeworkDeadlineReminder(input) {
 }
 
 /**
- * homework_filename：生成规范文件名。
- * @param {{kind?:string, name?:string, studentId?:string, task?:string, ext?:string}} [input]
- * kind: folder（整体文件夹）| report（报告）| zip（压缩包）| task（任务截图文件）
+ * homework_filename：生成规范文件名（支持 folder / report / zip / ppt / pdf / code / task，自动过滤非法字符）。
  */
-function homeworkFilename(input) {
+function homeworkFilename(input, config) {
   const o = input || {};
-  const name = pick(o, 'name', DEFAULT_STUDENT.name);
-  const studentId = pick(o, 'studentId', DEFAULT_STUDENT.studentId);
-  const kind = pick(o, 'kind', 'folder');
-  const task = pick(o, 'task', '任务一');
-  const ext = pick(o, 'ext', '').replace(/^\./, '');
+  const student = resolveStudent(o, config && config.student);
+  const name = sanitizeFilenamePart(student.name);
+  const studentId = sanitizeFilenamePart(student.studentId);
+  const kind = pick(o, 'kind', 'folder').toLowerCase();
+  const task = sanitizeFilenamePart(pick(o, 'task', '任务一'));
+  const defaultExts = {
+    report: '',
+    zip: '',
+    ppt: 'pptx',
+    pdf: 'pdf',
+    code: 'py',
+    folder: '',
+    task: '',
+  };
+  const rawExt = o.ext != null ? String(o.ext).trim() : defaultExts[kind] || '';
+  const ext = sanitizeFilenamePart(rawExt).replace(/^\./, '');
+
   let base;
   if (kind === 'report') base = `${name}${studentId}-任务报告`;
+  else if (kind === 'ppt') base = `${name}${studentId}-汇报`;
+  else if (kind === 'pdf') base = `${name}${studentId}-任务报告`;
+  else if (kind === 'code') base = `${name}${studentId}-${task}`;
   else if (kind === 'task') base = task;
   else base = `${name}${studentId}`; // folder / zip
+
   const filename = ext ? `${base}.${ext}` : base;
   return {
     filename,
@@ -351,7 +503,6 @@ function homeworkFilename(input) {
 
 /**
  * 已知课程→教材映射（只写已核实过的，不编造其他课程的教材内容）。
- * 其他课程走空白模板，由学生填教材名/拍教材或 PPT 页再核对。
  */
 const KNOWN_TEXTBOOKS = [
   {
@@ -376,7 +527,7 @@ const KNOWN_TEXTBOOKS = [
   },
   {
     course: 'Python应用开发',
-    textbook: null, // 教材名未核实，不编造；术语示例为已确认丢分点
+    textbook: null,
     editor: '',
     publisher: '',
     knownChapters: [],
@@ -402,34 +553,44 @@ const KNOWN_TERMS = [
   },
 ];
 
-function findKnownTextbook(course, textbook) {
+function loadJsonFileSafe(filePath) {
+  if (!filePath) return null;
+  try {
+    const abs = path.resolve(filePath);
+    if (!fs.existsSync(abs)) return null;
+    return JSON.parse(fs.readFileSync(abs, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function findKnownTextbook(course, textbook, extraTextbooks) {
+  const pool = [...KNOWN_TEXTBOOKS, ...(Array.isArray(extraTextbooks) ? extraTextbooks : [])];
   return (
-    KNOWN_TEXTBOOKS.find(
+    pool.find(
       (k) =>
-        (course && (k.course.includes(course) || course.includes(k.course))) ||
-        (textbook && k.textbook && k.textbook.includes(textbook.replace(/[《》]/g, '')))
+        k &&
+        ((course && k.course && (k.course.includes(course) || course.includes(k.course))) ||
+          (textbook && k.textbook && k.textbook.includes(textbook.replace(/[《》]/g, ''))))
     ) || null
   );
 }
 
 /**
  * homework_textbook：做作业前核对教材/PPT 的清单模板。
- * 原则：先核对教材，用教材的术语和模板方法，不用通用说法；
- * 已知课程给已核实映射，其他课程给空白模板，不编造教材内容。
- * @param {{course?:string, textbook?:string, chapter?:string, task?:string}} [input]
- * @returns {{known:boolean, course:string, textbook:(string|null), chapter:string, checklist:string[], text:string}}
  */
-function homeworkTextbook(input) {
+function homeworkTextbook(input, config) {
   const o = input || {};
   const course = pick(o, 'course', '（填课程名）');
   const chapter = pick(o, 'chapter', '（填章节，如第五章）');
   const task = pick(o, 'task', '');
+  const extraBooks = config && Array.isArray(config.customTextbooks) ? config.customTextbooks : [];
   const known = findKnownTextbook(
     o.course ? String(o.course).trim() : '',
-    o.textbook ? String(o.textbook).trim() : ''
+    o.textbook ? String(o.textbook).trim() : '',
+    extraBooks
   );
-  const textbook =
-    pick(o, 'textbook', '') || (known && known.textbook) || null;
+  const textbook = pick(o, 'textbook', '') || (known && known.textbook) || null;
 
   const checklist = [
     '先找教材/PPT 对应章节：翻到本章目录和作业涉及的小节，确认页码/小节号，不要凭印象做。',
@@ -453,17 +614,18 @@ function homeworkTextbook(input) {
   checklist.forEach((c, i) => lines.push(`${i + 1}. [ ] ${c}`));
 
   if (known) {
-    const matchedChapter = known.knownChapters.find(
+    const chList = Array.isArray(known.knownChapters) ? known.knownChapters : [];
+    const matchedChapter = chList.find(
       (ch) =>
         !o.chapter ||
-        ch.aliases.some((a) => String(o.chapter).includes(a)) ||
+        (Array.isArray(ch.aliases) && ch.aliases.some((a) => String(o.chapter).includes(a))) ||
         String(o.chapter).includes(ch.chapter)
     );
     if (matchedChapter) {
       lines.push('', `【已知章节要点】${matchedChapter.chapter}（已核实，可直接照做）：`);
-      matchedChapter.points.forEach((p) => lines.push(`- ${p}`));
+      (matchedChapter.points || []).forEach((p) => lines.push(`- ${p}`));
     }
-    if (known.notes.length) {
+    if (Array.isArray(known.notes) && known.notes.length) {
       lines.push('', '【已知提醒】');
       known.notes.forEach((n) => lines.push(`- ${n}`));
     }
@@ -491,42 +653,57 @@ function homeworkTextbook(input) {
   };
 }
 
-/**
- * homework_terms：术语对照表生成/查询。
- * 内置已核实两条，其余留空待学生查书填；查不到时提醒查书，不编造。
- * @param {{course?:string, query?:string, terms?:Array<{term:string, textbookTerm?:string, note?:string}>}} [input]
- * @returns {{terms:object[], found:(object|null), text:string}}
- */
-function homeworkTerms(input) {
-  const o = input || {};
-  const custom = Array.isArray(o.terms)
-    ? o.terms
-        .filter((t) => t && t.term)
-        .map((t) => ({
-          term: String(t.term),
-          textbookTerm: String(t.textbookTerm || ''),
-          course: String(t.course || o.course || ''),
-          note: String(t.note || ''),
-        }))
-    : [];
-  const terms = [...KNOWN_TERMS, ...custom];
+function normalizeTermItem(t, defaultCourse) {
+  return {
+    term: String(t.term),
+    textbookTerm: String(t.textbookTerm || ''),
+    course: String(t.course || defaultCourse || ''),
+    note: String(t.note || ''),
+  };
+}
 
-  let found = null;
+function lookupSingleTerm(terms, q) {
+  const ql = q.toLowerCase();
+  return (
+    terms.find((t) => t.term.toLowerCase() === ql || t.textbookTerm === q) ||
+    terms.find((t) => t.term.toLowerCase().includes(ql) || t.textbookTerm.includes(q)) ||
+    null
+  );
+}
+
+/**
+ * homework_terms：术语对照表生成/查询（支持 config.customTerms、termsFile 与多关键词 queries）。
+ */
+function homeworkTerms(input, config) {
+  const o = input || {};
+  const fromConfig =
+    config && Array.isArray(config.customTerms)
+      ? config.customTerms.filter((t) => t && t.term).map((t) => normalizeTermItem(t, o.course))
+      : [];
+  const fileRaw = loadJsonFileSafe(o.termsFile || (config && config.termsFile));
+  const fromFile = Array.isArray(fileRaw)
+    ? fileRaw.filter((t) => t && t.term).map((t) => normalizeTermItem(t, o.course))
+    : fileRaw && Array.isArray(fileRaw.terms)
+      ? fileRaw.terms.filter((t) => t && t.term).map((t) => normalizeTermItem(t, o.course))
+      : [];
+  const custom = Array.isArray(o.terms)
+    ? o.terms.filter((t) => t && t.term).map((t) => normalizeTermItem(t, o.course))
+    : [];
+  const terms = [...KNOWN_TERMS, ...fromConfig, ...fromFile, ...custom];
+
   const query = o.query ? String(o.query).trim() : '';
-  if (query) {
-    found =
-      terms.find(
-        (t) =>
-          t.term.toLowerCase() === query.toLowerCase() ||
-          t.textbookTerm === query ||
-          t.term.toLowerCase().includes(query.toLowerCase())
-      ) || null;
-  }
+  const queries = Array.isArray(o.queries)
+    ? o.queries.map((x) => String(x || '').trim()).filter(Boolean)
+    : query
+      ? [query]
+      : [];
+
+  const matches = queries.map((q) => ({ query: q, hit: lookupSingleTerm(terms, q) }));
+  const found = matches.length ? matches[0].hit : null;
 
   const rows = terms.map(
     (t) => `| ${t.term} | ${t.textbookTerm || '（待查书填）'} | ${t.note || ''} |`
   );
-  // 留空行，方便学生查书后补
   rows.push('| （待填） | （教材叫法） |  |', '| （待填） | （教材叫法） |  |');
 
   const lines = [
@@ -536,30 +713,29 @@ function homeworkTerms(input) {
     '| --- | --- | --- |',
     ...rows,
   ];
-  if (query) {
-    lines.push(
-      '',
-      found
-        ? `查询「${query}」：教材叫法是「${found.textbookTerm}」。${found.note || ''}`
-        : `查询「${query}」：对照表里还没有。不要猜、不要用通用说法凑，先查教材/PPT 对应章节，查到后填进表里。`
-    );
+  if (matches.length) {
+    lines.push('');
+    for (const m of matches) {
+      lines.push(
+        m.hit
+          ? `查询「${m.query}」：教材叫法是「${m.hit.textbookTerm}」。${m.hit.note || ''}`
+          : `查询「${m.query}」：对照表里还没有。不要猜、不要用通用说法凑，先查教材/PPT 对应章节，查到后填进表里。`
+      );
+    }
   }
   lines.push('', '提醒：不确定就查书别自信给错；术语没按教材叫法会丢分。');
-  return { terms, found, text: lines.join('\n') };
+  return { terms, found, matches, text: lines.join('\n') };
 }
 
 /**
  * homework_practice：实践项目大作业流程模板。
- * 流程：读任务书→查教材→列步骤→先跑通最小版本→截图留过程不清屏→报告结构→交付检查。
- * @param {{course?:string, task?:string, kind?:string, name?:string, studentId?:string}} [input]
- * kind: general | deep-learning | jupyter | label-studio（按课程名也能自动识别提示）
  */
-function homeworkPractice(input) {
+function homeworkPractice(input, config) {
   const o = input || {};
+  const student = resolveStudent(o, config && config.student);
+  const { name, studentId } = student;
   const course = pick(o, 'course', '（填课程名）');
   const task = pick(o, 'task', '（填老师任务书原文/要求）');
-  const name = pick(o, 'name', DEFAULT_STUDENT.name);
-  const studentId = pick(o, 'studentId', DEFAULT_STUDENT.studentId);
   const kindRaw = pick(o, 'kind', '');
   const probe = `${kindRaw} ${course} ${task}`;
   const isDL = /deep|深度学习|jupyter|notebook|pytorch|tensorflow/i.test(probe);
@@ -605,7 +781,7 @@ function homeworkPractice(input) {
   const lines = [
     `【实践大作业流程】${course}`,
     `- 任务：${task}`,
-    `- 学生：${name} / ${studentId}（示例，调用时覆盖）`,
+    `- 学生：${name} / ${studentId}`,
     '',
     '流程（一步一确认，不要跳步）：',
     ...steps.map((s, i) => `${i + 1}. ${s}`),
@@ -620,11 +796,12 @@ function homeworkPractice(input) {
 }
 
 /**
- * homework_ppt：PPT 制作规范。
- * @param {{title?:string, pages?:number, course?:string}} [input]
+ * homework_ppt：PPT 制作规范（文件名示例自动跟随学生姓名学号）。
  */
-function homeworkPpt(input) {
+function homeworkPpt(input, config) {
   const o = input || {};
+  const student = resolveStudent(o, config && config.student);
+  const sampleFile = homeworkFilename({ kind: 'ppt', name: student.name, studentId: student.studentId }).filename;
   const title = pick(o, 'title', '（填汇报题目）');
   const course = pick(o, 'course', '');
   const pages = typeof o.pages === 'number' && o.pages > 0 ? Math.round(o.pages) : 10;
@@ -646,7 +823,7 @@ function homeworkPpt(input) {
     '版式统一：同一套字体/配色/页脚页码，标题层级一致，不要每页换风格。',
   ];
   const exportCheck = [
-    '文件名含姓名学号（如 张三20240001-汇报.pptx，示例），逐字核对',
+    `文件名含姓名学号（如 ${sampleFile}），逐字核对`,
     '在另一台电脑/软件里打开检查：字体没丢、图片没裂、动画/视频能播',
     '老师要 PDF 就另导出一份 PDF 并核对页数；只要 pptx 就别多交',
     '讲稿备注写了；提交后确认状态是「待批阅」',
@@ -667,11 +844,17 @@ function homeworkPpt(input) {
 }
 
 /**
- * homework_doc：Word 报告规范。
- * @param {{title?:string, course?:string, template?:boolean}} [input]
+ * homework_doc：Word 报告规范（文件名示例自动跟随学生姓名学号）。
  */
-function homeworkDoc(input) {
+function homeworkDoc(input, config) {
   const o = input || {};
+  const student = resolveStudent(o, config && config.student);
+  const sampleFile = homeworkFilename({
+    kind: 'report',
+    name: student.name,
+    studentId: student.studentId,
+    ext: 'docx',
+  }).filename;
   const title = pick(o, 'title', '（填报告题目）');
   const course = pick(o, 'course', '');
   const rules = [
@@ -680,7 +863,7 @@ function homeworkDoc(input) {
     '正文：宋体/仿宋小四或按模板，行距统一，首行缩进 2 字符；段落之间不要空一堆空行。',
     '图表编号：图 1、图 2…表 1、表 2…连续编号，每张图表有标题，正文里引用到（“如图 1 所示”）；截图要清晰、配一句说明。',
     '参考文献/史料来源：只简单列书名/来源清单（如「史料来源」下逐条列书名），不要写“史料严谨版”“转述不编造”“互校”这类过程说明。',
-    '文件名规范：报告文件名含姓名学号（如 张三20240001-任务报告.docx，示例），逐字核对，不要多加期中/期末等字。',
+    `文件名规范：报告文件名含姓名学号（如 ${sampleFile}），逐字核对，不要多加期中/期末等字。`,
     '转 PDF 检查：老师要 PDF 时导出后逐页看——分页没乱、图表没跨页断裂、字体没变、页码连续。',
   ];
   const deAiChecklist = [
@@ -706,7 +889,6 @@ function homeworkDoc(input) {
 
 /**
  * homework_ai_ops：利于 AI 操作的任务规范（给执行作业的 AI 看）。
- * @param {{task?:string}} [input]
  */
 function homeworkAiOps(input) {
   const o = input || {};
@@ -730,82 +912,304 @@ function homeworkAiOps(input) {
   return { rules, text: lines.join('\n') };
 }
 
-const TOOLS = [
-  {
-    name: 'homework_brief',
-    description: '生成作业任务指令模板（学生信息、交付格式、禁乱装、只要截图、文件名规范等）',
-    handler: (args) => homeworkBrief(args || {}),
-  },
-  {
-    name: 'homework_checklist',
-    description: '交付前检查清单（文件名、数量、截图真实性、报告填写）',
-    handler: (args) => homeworkChecklist(args || {}).text,
-  },
-  {
-    name: 'homework_guard',
-    description: '检查计划/命令是否含乱装软件、画假图、破解验证码、代填计分考试等违规',
-    handler: (args) => homeworkGuard(args || '').text,
-  },
-  {
-    name: 'homework_portals',
-    description: '学习通/智慧职教入口与扫码登录指引（不存账号密码、不绕过验证码）',
-    handler: () => homeworkPortals().text,
-  },
-  {
-    name: 'homework_todo',
-    description: '把平台作业列表整理成待交清单模板',
-    handler: (args) => homeworkTodo(args || {}).text,
-  },
-  {
-    name: 'homework_deadline_reminder',
-    description: '生成作业截止提醒文案模板',
-    handler: (args) => homeworkDeadlineReminder(args || {}).text,
-  },
-  {
-    name: 'homework_filename',
-    description: '生成姓名+学号等规范文件名',
-    handler: (args) => homeworkFilename(args || {}).text,
-  },
-  {
-    name: 'homework_textbook',
-    description: '做作业前核对教材/PPT：已知课程给教材与章节模板映射，其他课程给空白核对模板，不编造',
-    handler: (args) => homeworkTextbook(args || {}).text,
-  },
-  {
-    name: 'homework_terms',
-    description: '术语对照表生成/查询（教材叫法优先，查不到提醒查书不编造）',
-    handler: (args) => homeworkTerms(args || {}).text,
-  },
-  {
-    name: 'homework_practice',
-    description: '实践项目大作业流程模板（读任务书→查教材→最小版本→截图留过程→报告→交付），含深度学习/Jupyter 与 Label Studio 提示',
-    handler: (args) => homeworkPractice(args || {}).text,
-  },
-  {
-    name: 'homework_ppt',
-    description: 'PPT 制作规范（页数结构、每页要点、字号、真素材配图、讲稿备注、导出检查）',
-    handler: (args) => homeworkPpt(args || {}).text,
-  },
-  {
-    name: 'homework_doc',
-    description: 'Word 报告规范（模板填写、标题层级、图表编号、史料来源只列书名、转 PDF 与去 AI 味检查）',
-    handler: (args) => homeworkDoc(args || {}).text,
-  },
-  {
-    name: 'homework_ai_ops',
-    description: '利于 AI 操作的规范（拆小步、可验证、路径明确、禁乱装、卡住汇报、省余额、查待批阅）',
-    handler: (args) => homeworkAiOps(args || {}).text,
-  },
-];
+/**
+ * homework_assistant：统一调度入口（compact 省词元模式使用，1 个工具分发全部能力）。
+ */
+const ACTION_DISPATCH = {
+  brief: (args, cfg) => homeworkBrief(args, cfg),
+  checklist: (args, cfg) => homeworkChecklist(args, cfg).text,
+  guard: (args) => homeworkGuard(args).text,
+  portals: () => homeworkPortals().text,
+  todo: (args) => homeworkTodo(args).text,
+  deadline_reminder: (args) => homeworkDeadlineReminder(args).text,
+  filename: (args, cfg) => homeworkFilename(args, cfg).text,
+  textbook: (args, cfg) => homeworkTextbook(args, cfg).text,
+  terms: (args, cfg) => homeworkTerms(args, cfg).text,
+  practice: (args, cfg) => homeworkPractice(args, cfg).text,
+  ppt: (args, cfg) => homeworkPpt(args, cfg).text,
+  doc: (args, cfg) => homeworkDoc(args, cfg).text,
+  ai_ops: (args) => homeworkAiOps(args).text,
+};
+
+function homeworkAssistant(input, config) {
+  const o = input || {};
+  const action = pick(o, 'action', '').toLowerCase().replace(/^homework_/, '');
+  const fn = ACTION_DISPATCH[action];
+  if (!fn) {
+    return {
+      ok: false,
+      action,
+      text: `未知 action「${action || '(空)'}」。可选：${Object.keys(ACTION_DISPATCH).join(', ')}`,
+    };
+  }
+  const params = o.params && typeof o.params === 'object' ? { ...o, ...o.params } : o;
+  return { ok: true, action, text: String(fn(params, config)) };
+}
+
+// ── 工具定义（含完整 JSON Schema parameters，适配 DSH 0.3.0） ──────────────
+
+function buildTools(config) {
+  const cfg = config || {};
+  return [
+    {
+      name: 'homework_brief',
+      description: '生成作业任务指令模板（学生信息、交付格式、禁乱装、只要截图、文件名规范等）',
+      parameters: {
+        type: 'object',
+        properties: {
+          course: { type: 'string', description: '课程名' },
+          task: { type: 'string', description: '老师布置的作业要求' },
+          delivery: { type: 'string', description: '交付格式说明' },
+          name: { type: 'string', description: '学生姓名（可选，默认读配置）' },
+          studentId: { type: 'string', description: '学号（可选）' },
+          className: { type: 'string', description: '班级（可选）' },
+          school: { type: 'string', description: '学校（可选）' },
+          extraRules: { type: 'array', items: { type: 'string' }, description: '额外硬规则列表' },
+        },
+        additionalProperties: false,
+      },
+      handler: (args) => homeworkBrief(args || {}, cfg),
+    },
+    {
+      name: 'homework_checklist',
+      description: '交付前检查清单与自动体检（支持传本地目录 dir 查套娃/空文件/锁文件/多余导出，或传 files 数组）',
+      parameters: {
+        type: 'object',
+        properties: {
+          dir: { type: 'string', description: '待交作业本地文件夹路径（推荐）' },
+          files: { type: 'array', items: { type: 'string' }, description: '交付文件名列表（可选）' },
+          name: { type: 'string', description: '学生姓名（可选）' },
+          studentId: { type: 'string', description: '学号（可选）' },
+          expectedCount: { type: 'number', description: '期望文件/截图数量（可选）' },
+          screenshotsOnly: { type: 'boolean', description: '是否老师只要截图（true 时检查有无多余 json/xml/csv）' },
+        },
+        additionalProperties: false,
+      },
+      handler: (args) => homeworkChecklist(args || {}, cfg).text,
+    },
+    {
+      name: 'homework_guard',
+      description: '执行前检查计划/命令是否含乱装包、危险删除、画假图、破解验证码、索要密码、代填计分考试等违规',
+      parameters: {
+        type: 'object',
+        properties: {
+          plan: { type: 'string', description: '待检查的执行计划或命令文本' },
+          command: { type: 'string', description: '待检查的终端命令（可与 plan 二选一）' },
+        },
+        additionalProperties: false,
+      },
+      handler: (args) => homeworkGuard(args || '').text,
+    },
+    {
+      name: 'homework_portals',
+      description: '学习通/智慧职教入口与扫码登录指引（不存账号密码、不绕过验证码）',
+      parameters: { type: 'object', properties: {}, additionalProperties: false },
+      handler: () => homeworkPortals().text,
+    },
+    {
+      name: 'homework_todo',
+      description: '把平台作业列表整理成待交清单 Markdown 表格',
+      parameters: {
+        type: 'object',
+        properties: {
+          assignments: {
+            type: 'array',
+            description: '作业条目列表（字符串或对象 {title, course, deadline, status}）',
+            items: { type: ['string', 'object'] },
+          },
+        },
+        additionalProperties: false,
+      },
+      handler: (args) => homeworkTodo(args || {}).text,
+    },
+    {
+      name: 'homework_deadline_reminder',
+      description: '生成作业截止提醒文案模板（只生成文案，不自动发消息）',
+      parameters: {
+        type: 'object',
+        properties: {
+          title: { type: 'string', description: '作业名称' },
+          course: { type: 'string', description: '课程名' },
+          deadline: { type: 'string', description: '截止时间' },
+        },
+        additionalProperties: false,
+      },
+      handler: (args) => homeworkDeadlineReminder(args || {}).text,
+    },
+    {
+      name: 'homework_filename',
+      description: '生成规范文件名（支持 folder/report/zip/ppt/pdf/code/task，自动过滤非法字符）',
+      parameters: {
+        type: 'object',
+        properties: {
+          kind: {
+            type: 'string',
+            enum: ['folder', 'report', 'zip', 'ppt', 'pdf', 'code', 'task'],
+            description: '文件类型',
+          },
+          name: { type: 'string', description: '学生姓名' },
+          studentId: { type: 'string', description: '学号' },
+          task: { type: 'string', description: '任务名称（kind=task 或 code 时使用）' },
+          ext: { type: 'string', description: '扩展名（如 docx、zip、pptx）' },
+        },
+        additionalProperties: false,
+      },
+      handler: (args) => homeworkFilename(args || {}, cfg).text,
+    },
+    {
+      name: 'homework_textbook',
+      description: '做作业前核对教材/PPT：已知课程给已核实模板映射，其他课程给空白核对模板，不编造',
+      parameters: {
+        type: 'object',
+        properties: {
+          course: { type: 'string', description: '课程名' },
+          textbook: { type: 'string', description: '教材名（可选）' },
+          chapter: { type: 'string', description: '章节（如 第五章）' },
+          task: { type: 'string', description: '作业名（可选）' },
+        },
+        additionalProperties: false,
+      },
+      handler: (args) => homeworkTextbook(args || {}, cfg).text,
+    },
+    {
+      name: 'homework_terms',
+      description: '教材术语对照表生成与查询（支持单查 query、批查 queries 与本地扩展 termsFile，查不到不编造）',
+      parameters: {
+        type: 'object',
+        properties: {
+          course: { type: 'string', description: '课程名' },
+          query: { type: 'string', description: '单个术语查询词' },
+          queries: { type: 'array', items: { type: 'string' }, description: '批量查询词列表' },
+          termsFile: { type: 'string', description: '本地自定义术语 JSON 文件路径（可选）' },
+          terms: {
+            type: 'array',
+            description: '补充术语列表 [{term, textbookTerm, note}]',
+            items: { type: 'object' },
+          },
+        },
+        additionalProperties: false,
+      },
+      handler: (args) => homeworkTerms(args || {}, cfg).text,
+    },
+    {
+      name: 'homework_practice',
+      description: '实践大作业流程模板（读任务书→查教材→最小版本→截图留过程→报告→交付），自动识别深度学习/Label Studio',
+      parameters: {
+        type: 'object',
+        properties: {
+          course: { type: 'string', description: '课程名' },
+          task: { type: 'string', description: '作业要求' },
+          kind: { type: 'string', description: '类型提示（general/deep-learning/jupyter/label-studio）' },
+          name: { type: 'string', description: '学生姓名' },
+          studentId: { type: 'string', description: '学号' },
+        },
+        additionalProperties: false,
+      },
+      handler: (args) => homeworkPractice(args || {}, cfg).text,
+    },
+    {
+      name: 'homework_ppt',
+      description: 'PPT 制作规范（页数结构、每页要点、字号、真素材配图、讲稿备注、导出检查）',
+      parameters: {
+        type: 'object',
+        properties: {
+          title: { type: 'string', description: '汇报题目' },
+          course: { type: 'string', description: '课程名' },
+          pages: { type: 'number', description: '目标总页数' },
+          name: { type: 'string', description: '学生姓名' },
+          studentId: { type: 'string', description: '学号' },
+        },
+        additionalProperties: false,
+      },
+      handler: (args) => homeworkPpt(args || {}, cfg).text,
+    },
+    {
+      name: 'homework_doc',
+      description: 'Word 报告规范（模板填写、标题层级、图表编号、史料来源只列书名、转 PDF 与去 AI 味检查）',
+      parameters: {
+        type: 'object',
+        properties: {
+          title: { type: 'string', description: '报告题目' },
+          course: { type: 'string', description: '课程名' },
+          name: { type: 'string', description: '学生姓名' },
+          studentId: { type: 'string', description: '学号' },
+        },
+        additionalProperties: false,
+      },
+      handler: (args) => homeworkDoc(args || {}, cfg).text,
+    },
+    {
+      name: 'homework_ai_ops',
+      description: '利于 AI 操作的规范（拆小步、可验证、路径明确、禁乱装、卡住汇报、省余额、查待批阅）',
+      parameters: {
+        type: 'object',
+        properties: {
+          task: { type: 'string', description: '当前任务名（可选）' },
+        },
+        additionalProperties: false,
+      },
+      handler: (args) => homeworkAiOps(args || {}).text,
+    },
+  ];
+}
+
+function buildUnifiedTool(config) {
+  const cfg = config || {};
+  return {
+    name: 'homework_assistant',
+    description:
+      '作业助手统一入口（省词元模式）：按 action 调用 brief/checklist/guard/portals/todo/deadline_reminder/filename/textbook/terms/practice/ppt/doc/ai_ops 全部功能。',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: Object.keys(ACTION_DISPATCH),
+          description: '要执行的子功能名称',
+        },
+        params: {
+          type: 'object',
+          description: '传给该子功能的参数对象（如 course/task/dir/files/query/kind/title/pages 等）',
+        },
+      },
+      required: ['action'],
+      additionalProperties: true,
+    },
+    handler: (args) => homeworkAssistant(args || {}, cfg).text,
+  };
+}
+
+const TOOLS = buildTools();
+const UNIFIED_TOOL = buildUnifiedTool();
+
+function toDshToolDef(tool) {
+  return {
+    name: tool.name,
+    description: tool.description,
+    parameters: tool.parameters || { type: 'object', properties: {}, additionalProperties: true },
+    output: TEXT_OUTPUT,
+    // 同时保留 handler 兼容旧测试/自定义宿主，DSH 0.3.0 使用 async execute(args) => { text }
+    handler: tool.handler,
+    async execute(args) {
+      const res = await tool.handler(args || {});
+      return { text: typeof res === 'string' ? res : String((res && res.text) || '') };
+    },
+  };
+}
 
 /**
- * dsh 插件入口（防御式注册）。
- * 公开文章说法：插件导出 apply(ctx)，inject=['tools']，ctx.tools.register() 注册工具。
- * 该 API 未在本机 dsh 上核实，因此这里兼容多种可能的注册签名，
- * 任一失败都吞掉异常，保证宿主不被拖垮；纯函数可直接 require 使用。
+ * DSH 0.3.0 插件入口（兼容 Cordis 生命周期与多版本宿主）。
+ * @param {object} ctx Cordis Context（需注入 tools）
+ * @param {object} [config]
+ * @param {'compact'|'full'} [config.toolMode='compact'] compact=仅注册2个省词元工具；full=注册全部13个独立工具
+ * @param {{name?:string, studentId?:string, className?:string, school?:string}} [config.student]
+ * @param {object[]} [config.customTextbooks]
+ * @param {object[]} [config.customTerms]
+ * @param {string} [config.termsFile]
  */
-function apply(ctx) {
+function apply(ctx, config = {}) {
   const registered = [];
+  const disposers = [];
   try {
     const tools = ctx && (ctx.tools || ctx.tool || null);
     if (!tools) return { registered, note: 'ctx.tools 不可用，跳过注册；纯函数仍可直接调用' };
@@ -816,59 +1220,80 @@ function apply(ctx) {
       null;
     if (!register) return { registered, note: '未找到 tools.register，跳过注册；请按本机 dsh 版本核对 API' };
 
-    for (const tool of TOOLS) {
+    const cfg = config && typeof config === 'object' ? config : {};
+    const mode = cfg.toolMode === 'full' ? 'full' : 'compact';
+    const allTools = buildTools(cfg);
+    const guardTool = allTools.find((t) => t.name === 'homework_guard');
+    const selected = mode === 'full' ? allTools : [buildUnifiedTool(cfg), guardTool].filter(Boolean);
+
+    for (const tool of selected) {
       try {
-        // 先试对象式 register({name, description, handler})，
-        // 失败再试 register(name, handler)。
+        const def = toDshToolDef(tool);
+        let dispose;
         try {
-          register({ name: tool.name, description: tool.description, handler: tool.handler, execute: tool.handler });
-        } catch (e1) {
-          register(tool.name, tool.handler);
+          dispose = register(def);
+        } catch {
+          dispose = register(tool.name, tool.handler);
         }
+        if (typeof dispose === 'function') disposers.push(dispose);
         registered.push(tool.name);
-      } catch (e2) {
+      } catch {
         // 单个工具注册失败不影响其他工具
       }
     }
-  } catch (e) {
-    // 防御式：插件注册异常不拖垮宿主
+
+    if (disposers.length > 0 && typeof ctx.on === 'function') {
+      ctx.on('dispose', () => {
+        for (const fn of disposers) {
+          try {
+            fn();
+          } catch {
+            // 清理忽略异常
+          }
+        }
+      });
+    }
+  } catch {
+    // 防御式：插件异常不拖垮宿主
   }
-  return { registered };
+  return { registered, toolMode: (config && config.toolMode) === 'full' ? 'full' : 'compact' };
 }
 
-module.exports = {
-  name: 'dsh-homework-assistant',
-  inject: ['tools'],
-  apply,
-  TOOLS,
-  DEFAULT_STUDENT,
-  homeworkBrief,
-  homeworkChecklist,
-  homeworkGuard,
-  homeworkPortals,
-  homeworkTodo,
-  homeworkDeadlineReminder,
-  homeworkFilename,
-  homeworkTextbook,
-  homeworkTerms,
-  homeworkPractice,
-  homeworkPpt,
-  homeworkDoc,
-  homeworkAiOps,
-  KNOWN_TEXTBOOKS,
-  KNOWN_TERMS,
-  // snake_case 别名，方便按工具名调用
-  homework_brief: homeworkBrief,
-  homework_checklist: homeworkChecklist,
-  homework_guard: homeworkGuard,
-  homework_portals: homeworkPortals,
-  homework_todo: homeworkTodo,
-  homework_deadline_reminder: homeworkDeadlineReminder,
-  homework_filename: homeworkFilename,
-  homework_textbook: homeworkTextbook,
-  homework_terms: homeworkTerms,
-  homework_practice: homeworkPractice,
-  homework_ppt: homeworkPpt,
-  homework_doc: homeworkDoc,
-  homework_ai_ops: homeworkAiOps,
-};
+exports.name = 'dsh-homework-assistant';
+exports.inject = ['tools'];
+exports.apply = apply;
+exports.TOOLS = TOOLS;
+exports.UNIFIED_TOOL = UNIFIED_TOOL;
+exports.TEXT_OUTPUT = TEXT_OUTPUT;
+exports.DEFAULT_STUDENT = DEFAULT_STUDENT;
+exports.homeworkBrief = homeworkBrief;
+exports.homeworkChecklist = homeworkChecklist;
+exports.homeworkGuard = homeworkGuard;
+exports.homeworkPortals = homeworkPortals;
+exports.homeworkTodo = homeworkTodo;
+exports.homeworkDeadlineReminder = homeworkDeadlineReminder;
+exports.homeworkFilename = homeworkFilename;
+exports.homeworkTextbook = homeworkTextbook;
+exports.homeworkTerms = homeworkTerms;
+exports.homeworkPractice = homeworkPractice;
+exports.homeworkPpt = homeworkPpt;
+exports.homeworkDoc = homeworkDoc;
+exports.homeworkAiOps = homeworkAiOps;
+exports.homeworkAssistant = homeworkAssistant;
+exports.KNOWN_TEXTBOOKS = KNOWN_TEXTBOOKS;
+exports.KNOWN_TERMS = KNOWN_TERMS;
+// snake_case 别名，方便按工具名调用
+exports.homework_brief = homeworkBrief;
+exports.homework_checklist = homeworkChecklist;
+exports.homework_guard = homeworkGuard;
+exports.homework_portals = homeworkPortals;
+exports.homework_todo = homeworkTodo;
+exports.homework_deadline_reminder = homeworkDeadlineReminder;
+exports.homework_filename = homeworkFilename;
+exports.homework_textbook = homeworkTextbook;
+exports.homework_terms = homeworkTerms;
+exports.homework_practice = homeworkPractice;
+exports.homework_ppt = homeworkPpt;
+exports.homework_doc = homeworkDoc;
+exports.homework_ai_ops = homeworkAiOps;
+exports.homework_assistant = homeworkAssistant;

@@ -1,1 +1,46 @@
-{"description":"DeepSeek Harness 作业助手插件：作业指令模板、交付检查、违规拦截、学习平台入口指引、教材术语核对","dsh":{"bundle":"cordis.patch.yml"},"engines":{"node":">=18"},"keywords":["dsh-plugin","deepseek-harness","dsh","homework","student","cordis"],"license":"MIT","main":"index.js","name":"dsh-homework-assistant","scripts":{"test":"node test.js"},"type":"commonjs","version":"0.1.0"}
+{
+  "name": "dsh-homework-assistant",
+  "version": "0.2.0",
+  "description": "DeepSeek Harness 作业助手插件：作业指令模板、本地交付体检、违规拦截、学习平台入口指引、教材术语核对与省词元工具集",
+  "license": "MIT",
+  "type": "commonjs",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Huxavier666/dsh-homework-assistant.git"
+  },
+  "homepage": "https://github.com/Huxavier666/dsh-homework-assistant#readme",
+  "bugs": {
+    "url": "https://github.com/Huxavier666/dsh-homework-assistant/issues"
+  },
+  "engines": {
+    "node": ">=18",
+    "dsh": ">=0.2.0-rc.2 || >=0.3.0-rc.2"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "scripts": {
+    "test": "node test.js"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "cordis",
+    "homework",
+    "student"
+  ]
+}
