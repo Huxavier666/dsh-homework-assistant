@@ -284,8 +284,21 @@ check('apply 按 DSH 0.3.0 真实协议注册（compact/full + Schema + TEXT_OUT
   assert.deepStrictEqual(plugin.inject, ['tools']);
 });
 
-// 10. ESM 动态导入兼容性验证（Cordis / DSH 0.3.0 以 ESM import 加载 CJS 包）
-check('ESM import() 兼容（Cordis 加载验证）', async () => {
+// 10. ESM 动态导入兼容性验证（Cordis / DSH 0.3.0 & 0.4.0 以 ESM import 加载 CJS 包）
+check('ESM import() 与 0.4.0 引擎范围及 ctx.effect 清理兼容', async () => {
+  const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8'));
+  assert.ok(pkg.engines.dsh.includes('>=0.4.0-alpha.1'));
+
+  let effectDisposed = 0;
+  let effectCleanup = null;
+  plugin.apply({
+    tools: { register: () => () => { effectDisposed += 1; } },
+    effect: (fn) => { effectCleanup = fn(); },
+  });
+  assert.strictEqual(typeof effectCleanup, 'function');
+  effectCleanup();
+  assert.strictEqual(effectDisposed, 2);
+
   const mod = await import(pathToFileURL(path.join(__dirname, 'index.js')).href);
   assert.strictEqual(mod.name, 'dsh-homework-assistant');
   assert.deepStrictEqual(mod.inject, ['tools']);

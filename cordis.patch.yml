@@ -1,5 +1,5 @@
 # DeepSeek Harness (dsh) bundle patch
-# 已按本机 DSH 0.3.0 真实规范核对：顶层必须为 YAML 数组（- insert:），入口由 package.json 解析。
+# 已按本机 DSH 0.3.0 / 0.4.0 真实规范核对：顶层必须为 YAML 数组（- insert:），入口由 package.json 解析。
 # 可在 profile 的 cordis.patch.yml 中通过同 id: homework-assistant 覆盖 config（如 student、toolMode）。
 - insert:
     - id: homework-assistant

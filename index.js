@@ -1,12 +1,12 @@
 'use strict';
 
 /**
- * dsh-homework-assistant v0.2.0
+ * dsh-homework-assistant v0.2.1
  * DeepSeek Harness (dsh) 作业助手插件（纯 JS、零依赖）
  *
  * 设计原则：
- * - 已按 DSH 0.3.0 真实插件协议对齐：支持 JSON Schema `parameters`、`TEXT_OUTPUT`
- *   （`{ text }` + `render`）、`config` 注入与 `dispose` 生命周期清理。
+ * - 已按 DSH 0.3.0 / 0.4.0 真实插件协议对齐：支持 JSON Schema `parameters`、`TEXT_OUTPUT`
+ *   （`{ text }` + `render`）、`config` 注入与 `dispose` / `effect` 生命周期清理。
  * - 默认 `toolMode: 'compact'`（省词元模式，仅注册 `homework_assistant` + `homework_guard`），
  *   也可在配置中设为 `toolMode: 'full'` 注册全部独立工具。
  * - 核心逻辑全部为纯函数（除 `homeworkChecklist({ dir })` 可选本地目录体检外），
@@ -1242,8 +1242,8 @@ function apply(ctx, config = {}) {
       }
     }
 
-    if (disposers.length > 0 && typeof ctx.on === 'function') {
-      ctx.on('dispose', () => {
+    if (disposers.length > 0) {
+      const cleanup = () => {
         for (const fn of disposers) {
           try {
             fn();
@@ -1251,7 +1251,16 @@ function apply(ctx, config = {}) {
             // 清理忽略异常
           }
         }
-      });
+      };
+      if (typeof ctx.effect === 'function') {
+        try {
+          ctx.effect(() => cleanup);
+        } catch {
+          if (typeof ctx.on === 'function') ctx.on('dispose', cleanup);
+        }
+      } else if (typeof ctx.on === 'function') {
+        ctx.on('dispose', cleanup);
+      }
     }
   } catch {
     // 防御式：插件异常不拖垮宿主

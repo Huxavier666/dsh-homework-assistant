@@ -4,13 +4,13 @@
 [![Release](https://img.shields.io/github/v/release/Huxavier666/dsh-homework-assistant?display_name=tag)](https://github.com/Huxavier666/dsh-homework-assistant/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen.svg)](package.json)
-[![DSH](https://img.shields.io/badge/DSH-0.2%2B%20%2F%200.3%2B-orange.svg)](cordis.patch.yml)
+[![DSH](https://img.shields.io/badge/DSH-0.2%2B%20%2F%200.3%2B%20%2F%200.4%2B-orange.svg)](cordis.patch.yml)
 
 给 **DeepSeek Harness（dsh）** 加一套实战防翻车的作业规范与交付体检工具，专治做大学实操大作业时的常见坑：
 乱装软件、误删素材、画假图、导出格式搞错、文件名写错、文件夹套文件夹、空文件/锁文件混进压缩包、进度看不懂、余额被重试烧掉。
 
 - **纯 JavaScript、零第三方依赖**，核心逻辑不依赖 dsh 也能单独调用和测试；
-- **已按 DeepSeek Harness 0.3.0 真实插件协议核对**：完整支持 `dsh.bundle.patch`、数组式 `cordis.patch.yml`、JSON Schema `parameters`、`TEXT_OUTPUT` 返回渲染、`config` 配置注入与 `dispose` 清理，同时兼容 CJS `require()` 与 ESM `import()`；
+- **已按 DeepSeek Harness 0.3.0 / 0.4.0 真实插件协议核对**：完整支持 `dsh.bundle.patch`、数组式 `cordis.patch.yml`、JSON Schema `parameters`、`TEXT_OUTPUT` 返回渲染、`config` 配置注入与 `dispose` / `effect` 清理，同时兼容 CJS `require()` 与 ESM `import()`；
 - **内置 `compact` 省词元模式（默认）**：仅注册 `homework_assistant` + `homework_guard` 两个工具，比全量注册 13 个工具节省 **80%+ 工具定义词元**。
 
 ---
